@@ -1,0 +1,18 @@
+# compiled binaries
+/rocket2sb
+/rocket2sb-bot
+*.exe
+
+# local test/scratch files - may contain real credentials, never commit these
+links.txt
+output.txt
+output2.txt
+*.bak
+*.bak.*
+*.old
+*.old.*
+
+# editor/OS
+.DS_Store
+.idea/
+.vscode/
