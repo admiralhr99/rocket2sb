@@ -17,8 +17,15 @@
 //     "security" to a reality-specific value). A config can't
 //     actually be Reality without a public key, so pbk's mere
 //     presence is treated as authoritative, not just security=reality.
-//   - vmess/ss already use the same base64-JSON / SIP002 format
-//     everywhere, no Shadowrocket-specific handling needed.
+//   - vless legacy keys: "xtls" is the old spelling of "flow" (1 =
+//     xtls-rprx-direct, 2 = xtls-rprx-vision) and "fingerprint" the
+//     old spelling of "fp". Dropping them made converted Reality links
+//     lose the Vision flow, which servers that require it then refuse.
+//   - vmess: Shadowrocket's own export is
+//     vmess://BASE64(method:uuid@host:port)?remarks=..&obfs=..&peer=..
+//     (not the v2rayN base64-JSON form); both forms are parsed.
+//   - ss already uses the SIP002 format everywhere, no
+//     Shadowrocket-specific handling needed.
 //   - hysteria2/hy2: standard URI scheme per the official spec
 //     (https://v2.hysteria.network/docs/developers/URI-Scheme/).
 package rocketconv
@@ -157,6 +164,11 @@ func toInt(v interface{}) int {
 
 func parseVMess(link string) (*Node, error) {
 	body := strings.TrimPrefix(link, "vmess://")
+	// Shadowrocket native form carries a query string; base64-JSON links
+	// (v2rayN/NekoBox) never contain '?', so this cannot shadow them.
+	if strings.Contains(body, "?") {
+		return parseVMessShadowrocket(body)
+	}
 	raw, err := b64Decode(body)
 	if err != nil {
 		return nil, fmt.Errorf("vmess base64 decode: %w", err)
@@ -190,6 +202,98 @@ func parseVMess(link string) (*Node, error) {
 		n.SNI = vj.Host
 	}
 	return n, nil
+}
+
+// parseVMessShadowrocket parses Shadowrocket's native vmess export:
+//
+//	vmess://BASE64(method:uuid@host:port)?remarks=..&obfs=websocket&obfsParam=<host>&path=..&tls=1&peer=<sni>&alterId=0
+func parseVMessShadowrocket(body string) (*Node, error) {
+	fragment := ""
+	if idx := strings.Index(body, "#"); idx >= 0 {
+		fragment = body[idx+1:]
+		body = body[:idx]
+	}
+	idx := strings.Index(body, "?")
+	authority := strings.TrimSuffix(body[:idx], "/")
+	q, _ := url.ParseQuery(body[idx+1:])
+
+	dec, err := b64Decode(authority)
+	if err != nil {
+		return nil, fmt.Errorf("vmess shadowrocket authority decode: %w", err)
+	}
+	decoded := string(dec)
+	at := strings.LastIndex(decoded, "@")
+	if at < 0 {
+		return nil, fmt.Errorf("vmess shadowrocket authority malformed, no '@' after decode: %q", decoded)
+	}
+	cred, hostPort := decoded[:at], decoded[at+1:]
+	method, uuid := "auto", cred
+	if ci := strings.Index(cred, ":"); ci >= 0 {
+		method, uuid = cred[:ci], cred[ci+1:]
+	}
+	host, portStr, err := splitHostPort(hostPort)
+	if err != nil {
+		return nil, fmt.Errorf("vmess shadowrocket hostport: %w", err)
+	}
+	port, _ := strconv.Atoi(portStr)
+
+	n := &Node{
+		Proto:   "vmess",
+		Server:  host,
+		Port:    port,
+		UUID:    uuid,
+		AlterID: toInt(firstNonEmpty(q.Get("alterId"), q.Get("aid"))),
+		Method:  firstNonEmpty(method, "auto"),
+		Network: firstNonEmpty(q.Get("net"), mapShadowrocketObfs(q.Get("obfs")), "tcp"),
+		WSHost:  firstNonEmpty(q.Get("host"), vmessObfsParamHost(q.Get("obfsParam"))),
+		WSPath:  q.Get("path"),
+		GRPCSvc: q.Get("path"),
+		SNI:     firstNonEmpty(q.Get("sni"), q.Get("peer")),
+		FP:      firstNonEmpty(q.Get("fp"), q.Get("fingerprint")),
+	}
+	if tlsFlag := q.Get("tls"); tlsFlag == "1" || strings.EqualFold(tlsFlag, "true") || q.Get("security") == "tls" {
+		n.TLS = true
+	}
+	if alpn := q.Get("alpn"); alpn != "" {
+		n.ALPN = strings.Split(alpn, ",")
+	}
+	if n.SNI == "" {
+		n.SNI = n.WSHost
+	}
+
+	tag := fragment
+	if tag == "" {
+		tag = firstNonEmpty(q.Get("remarks"), q.Get("remark"), q.Get("ps"))
+	}
+	if unesc, err := url.QueryUnescape(tag); err == nil {
+		tag = unesc
+	}
+	if tag == "" {
+		tag = n.Server
+	}
+	n.Tag = tag
+	return n, nil
+}
+
+// vmessObfsParamHost returns the Host from Shadowrocket's obfsParam, which is
+// either the bare host or a JSON header object like {"Host":"example.com"}.
+func vmessObfsParamHost(p string) string {
+	p = strings.TrimSpace(p)
+	if !strings.HasPrefix(p, "{") {
+		return p
+	}
+	var m map[string]interface{}
+	if err := json.Unmarshal([]byte(p), &m); err != nil {
+		return p
+	}
+	for k, v := range m {
+		if strings.EqualFold(k, "host") {
+			if sv, ok := v.(string); ok {
+				return sv
+			}
+		}
+	}
+	return ""
 }
 
 // ---------------------------------------------------------------------------
@@ -236,6 +340,11 @@ func parseVLESSOrTrojan(link, proto string) (*Node, error) {
 		at := strings.LastIndex(authority, "@")
 		uuidOrPass = authority[:at]
 		hostPort = authority[at+1:]
+		// userinfo is percent-encoded in share links; keep the real password
+		// (otherwise re-serializing would encode it a second time)
+		if u, err := url.PathUnescape(uuidOrPass); err == nil {
+			uuidOrPass = u
+		}
 	} else {
 		// Shadowrocket legacy form: whole authority is base64-wrapped
 		dec, err := b64Decode(authority)
@@ -285,6 +394,15 @@ func parseVLESSOrTrojan(link, proto string) (*Node, error) {
 	n.WSPath = q.Get("path")
 	n.GRPCSvc = firstNonEmpty(q.Get("serviceName"), q.Get("path"))
 	n.Flow = q.Get("flow")
+	if n.Flow == "" && proto == "vless" {
+		// Shadowrocket legacy: xtls=1 -> xtls-rprx-direct, xtls=2 -> xtls-rprx-vision
+		switch q.Get("xtls") {
+		case "1":
+			n.Flow = "xtls-rprx-direct"
+		case "2":
+			n.Flow = "xtls-rprx-vision"
+		}
+	}
 
 	// TLS / SNI: modern "security"/"sni", else Shadowrocket "tls"/"peer"
 	n.SNI = firstNonEmpty(q.Get("sni"), q.Get("peer"))
@@ -316,7 +434,7 @@ func parseVLESSOrTrojan(link, proto string) (*Node, error) {
 		n.SID = q.Get("sid")
 		n.SPX = q.Get("spx")
 	}
-	n.FP = q.Get("fp")
+	n.FP = firstNonEmpty(q.Get("fp"), q.Get("fingerprint"))
 	if alpn := q.Get("alpn"); alpn != "" {
 		n.ALPN = strings.Split(alpn, ",")
 	}
@@ -660,55 +778,66 @@ func ToShareLink(n *Node) (string, error) {
 		} else {
 			userinfo = n.Password
 		}
-		q := url.Values{}
-		if n.Proto == "vless" {
-			q.Set("encryption", "none")
+		// Parameter order mirrors what NekoBox/v2rayN export themselves:
+		// type, encryption, flow, sni, fp, security, pbk, sid, spx, alpn,
+		// host, path, serviceName (order is cosmetic; every client parses all).
+		var kv []string
+		add := func(k, v string) { kv = append(kv, k+"="+url.QueryEscape(v)) }
+		network := n.Network
+		if network == "" {
+			network = "tcp"
 		}
-		if n.Network != "" && n.Network != "tcp" {
-			q.Set("type", n.Network)
+		add("type", network)
+		if n.Proto == "vless" {
+			add("encryption", "none")
+		}
+		if n.Flow != "" {
+			add("flow", n.Flow)
+		}
+		if n.SNI != "" {
+			add("sni", n.SNI)
+		}
+		fp := n.FP
+		if fp == "" && n.TLS && n.Reality {
+			fp = "chrome" // Reality needs a uTLS fingerprint; chrome is the spec default
+		}
+		if fp != "" {
+			add("fp", fp)
 		}
 		if n.TLS {
 			if n.Reality {
-				q.Set("security", "reality")
-				q.Set("pbk", n.PBK)
+				add("security", "reality")
+				add("pbk", n.PBK)
 				if n.SID != "" {
-					q.Set("sid", n.SID)
+					add("sid", n.SID)
 				}
 				if n.SPX != "" {
-					q.Set("spx", n.SPX)
+					add("spx", n.SPX)
 				}
 			} else {
-				q.Set("security", "tls")
+				add("security", "tls")
 			}
 		} else {
-			q.Set("security", "none")
-		}
-		if n.SNI != "" {
-			q.Set("sni", n.SNI)
-		}
-		if n.FP != "" {
-			q.Set("fp", n.FP)
-		}
-		if n.WSHost != "" {
-			q.Set("host", n.WSHost)
-		}
-		if n.WSPath != "" {
-			q.Set("path", n.WSPath)
-		}
-		if n.Network == "grpc" && n.GRPCSvc != "" {
-			q.Set("serviceName", n.GRPCSvc)
-		}
-		if n.Flow != "" {
-			q.Set("flow", n.Flow)
+			add("security", "none")
 		}
 		if len(n.ALPN) > 0 {
-			q.Set("alpn", strings.Join(n.ALPN, ","))
+			add("alpn", strings.Join(n.ALPN, ","))
+		}
+		if n.WSHost != "" {
+			add("host", n.WSHost)
+		}
+		if n.WSPath != "" {
+			add("path", n.WSPath)
+		}
+		if n.Network == "grpc" && n.GRPCSvc != "" {
+			add("serviceName", n.GRPCSvc)
 		}
 		u := url.URL{
 			Scheme:   n.Proto,
 			User:     url.User(userinfo),
 			Host:     fmt.Sprintf("%s:%d", n.Server, n.Port),
-			RawQuery: q.Encode(),
+			Path:     "/",
+			RawQuery: strings.Join(kv, "&"),
 			Fragment: n.Tag,
 		}
 		return u.String(), nil
