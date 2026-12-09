@@ -557,12 +557,12 @@ func parseHysteria2(link string) (*Node, error) {
 		Server:       host,
 		Port:         port,
 		Password:     auth,
-		SNI:          q.Get("sni"),
+		SNI:          firstNonEmpty(q.Get("sni"), q.Get("peer")), // Shadowrocket exports the SNI as "peer"
 		OBFS:         q.Get("obfs"),
 		OBFSPassword: q.Get("obfs-password"),
 		PinSHA256:    q.Get("pinSHA256"),
 	}
-	if ins := q.Get("insecure"); ins == "1" || strings.EqualFold(ins, "true") {
+	if ins := firstNonEmpty(q.Get("insecure"), q.Get("allowInsecure")); ins == "1" || strings.EqualFold(ins, "true") {
 		n.Insecure = true
 	}
 
