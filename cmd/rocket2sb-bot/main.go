@@ -70,6 +70,20 @@ func newBotClient(token string) *botClient {
 	}
 }
 
+// scrub removes the bot token from err before it can reach a log line.
+// net/http wraps transport failures (timeouts, resets, DNS errors) in a
+// *url.Error whose message embeds the full request URL, and for the
+// Telegram Bot API that URL carries the token in its path
+// (https://api.telegram.org/bot<TOKEN>/getUpdates). The error chain is
+// preserved (errors.Is/As keep working); only the URL text is redacted.
+func (c *botClient) scrub(err error) error {
+	var ue *url.Error
+	if errors.As(err, &ue) && c.token != "" {
+		ue.URL = strings.ReplaceAll(ue.URL, c.token, "<token>")
+	}
+	return err
+}
+
 type apiResponse[T any] struct {
 	OK          bool   `json:"ok"`
 	Result      T      `json:"result"`
@@ -96,13 +110,13 @@ func (c *botClient) call(ctx context.Context, method string, form url.Values, ou
 	endpoint := apiBase + c.token + "/" + method
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
 	if err != nil {
-		return fmt.Errorf("build request: %w", err)
+		return fmt.Errorf("build request: %w", c.scrub(err))
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("%s: %w", method, err)
+		return fmt.Errorf("%s: %w", method, c.scrub(err))
 	}
 	defer resp.Body.Close()
 
@@ -175,13 +189,13 @@ func (c *botClient) sendPhoto(ctx context.Context, chatID int64, png []byte, cap
 	endpoint := apiBase + c.token + "/sendPhoto"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, &buf)
 	if err != nil {
-		return fmt.Errorf("sendPhoto: build request: %w", err)
+		return fmt.Errorf("sendPhoto: build request: %w", c.scrub(err))
 	}
 	req.Header.Set("Content-Type", w.FormDataContentType())
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("sendPhoto: %w", err)
+		return fmt.Errorf("sendPhoto: %w", c.scrub(err))
 	}
 	defer resp.Body.Close()
 
